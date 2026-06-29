@@ -70,6 +70,13 @@ jobs:
         if: steps.cache-theos.outputs.cache-hit != 'true'
         uses: Randomblock1/theos-action@v1
 
+      # These tools are installed by the Theos action, but Homebrew packages do
+      # NOT persist across runs — so on a Theos cache-hit (which skips the setup
+      # step) signing/packaging would fail with "ldid: command not found".
+      # Install them explicitly every run.
+      - name: Install packaging tools (ldid, dpkg, make)
+        run: brew install ldid dpkg make
+
       - name: Set GNU Make path
         run: echo "PATH=$(brew --prefix make)/libexec/gnubin:$PATH" >> $GITHUB_ENV
 
