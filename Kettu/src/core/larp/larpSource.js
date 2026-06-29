@@ -1028,12 +1028,29 @@ export default function larpFactory(vendetta) {
             return ret;
           }
         }
-        if (n !== "ProfileBadge" && n !== "RenderedBadge") return ret;
+        // NOTE: we intentionally do NOT gate on the component displayName
+        // (ProfileBadge / RenderedBadge). Different app appearances ("dark",
+        // "super dark"/AMOLED, etc.) can render badges through differently
+        // named / wrapped components, so we match purely on our own larp id.
         var id = ret.props.id;
         if (typeof id !== "string") return ret;
         var meta = LARP_BADGE_META[id];
         if (!meta) return ret;
+
+        // Force the real artwork and clear any theme tint. Dark / super-dark
+        // themes apply a tintColor to badge images, which recolors our
+        // full-colour PNG into a single (often invisible) shade. Setting
+        // tintColor to null on both the prop and the (flattened) style makes
+        // the badge visible regardless of the active appearance.
         ret.props.source = { uri: meta.uri };
+        ret.props.tintColor = null;
+        if (ret.props.resizeMode == null) ret.props.resizeMode = "contain";
+        var clearTint = { tintColor: null, opacity: 1 };
+        var bst = ret.props.style;
+        if (Array.isArray(bst)) ret.props.style = bst.concat([clearTint]);
+        else if (bst && typeof bst === "object") ret.props.style = [bst, clearTint];
+        else ret.props.style = clearTint;
+
         if (String(id).indexOf("larp-") === 0) {
           var innerId = id.slice(5);
           if (NITRO_LARP_SET[innerId] || BOOST_LARP_SET[innerId]) {
