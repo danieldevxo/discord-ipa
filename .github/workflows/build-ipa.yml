@@ -128,7 +128,7 @@ jobs:
         if: ${{ inputs.ipa_url != '' }}
         run: |
           echo "Using manually provided ipa_url"
-          curl -fL --retry 3 --retry-delay 5 -o discord.ipa "${{ inputs.ipa_url }}"
+          curl -fL --retry 3 --retry-delay 5 -o base.ipa "${{ inputs.ipa_url }}"
 
       - name: Auto-fetch most recent decrypted Discord IPA
         if: ${{ inputs.ipa_url == '' }}
@@ -151,35 +151,35 @@ jobs:
           )
           for url in "${CANDIDATES[@]}"; do
             echo "::group::Trying $url"
-            if curl -fL --retry 2 --retry-delay 3 --max-time 900 -o discord.ipa "$url"; then
-              TYPE=$(file --mime-type -b discord.ipa)
+            if curl -fL --retry 2 --retry-delay 3 --max-time 900 -o base.ipa "$url"; then
+              TYPE=$(file --mime-type -b base.ipa)
               if [ "$TYPE" = "application/zip" ] || [ "$TYPE" = "application/x-ios-app" ]; then
                 echo "Got valid decrypted IPA from: $url"
                 echo "::endgroup::"
                 break
               fi
               echo "Downloaded file is not a valid IPA ($TYPE), skipping"
-              rm -f discord.ipa
+              rm -f base.ipa
             else
               echo "Could not download, trying next"
-              rm -f discord.ipa
+              rm -f base.ipa
             fi
             echo "::endgroup::"
           done
-          if [ ! -f discord.ipa ]; then
+          if [ ! -f base.ipa ]; then
             echo "::error::No decrypted Discord IPA could be fetched from known sources. Provide 'ipa_url' manually."
             exit 1
           fi
 
       - name: Validate IPA
         run: |
-          if [ ! -f discord.ipa ]; then
+          if [ ! -f base.ipa ]; then
             echo "::error::No Discord IPA was produced. Provide 'ipa_url' or set the DECRYPTEDAPPSTORE_TOKEN secret."
             exit 1
           fi
-          ls -lh discord.ipa
-          file discord.ipa
-          TYPE=$(file --mime-type -b discord.ipa)
+          ls -lh base.ipa
+          file base.ipa
+          TYPE=$(file --mime-type -b base.ipa)
           if [ "$TYPE" != "application/x-ios-app" ] && [ "$TYPE" != "application/zip" ]; then
             echo "::error::Downloaded file is not a valid IPA (detected: $TYPE)."
             exit 1
@@ -204,7 +204,7 @@ jobs:
           DEB_PATH=$(find ./artifacts -name "*.deb" | head -n 1)
           echo "Using DEB: $DEB_PATH"
           cyan -uwsgq \
-            -i discord.ipa \
+            -i base.ipa \
             -o "${{ steps.meta.outputs.app_name }}.ipa" \
             -f "$DEB_PATH"
           ls -lh "${{ steps.meta.outputs.app_name }}.ipa"
