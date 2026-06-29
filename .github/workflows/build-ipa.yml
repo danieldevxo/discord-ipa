@@ -27,6 +27,10 @@ on:
 env:
   GH_TOKEN: ${{ github.token }}
 
+# Needed so softprops/action-gh-release can create the Release + tag.
+permissions:
+  contents: write
+
 jobs:
   build-tweak:
     name: Build tweak (.deb) with embedded bundle
