@@ -19,6 +19,7 @@ export default function larpFactory(vendetta) {
   var findByName = vendetta.metro.findByName;
   var findByProps = vendetta.metro.findByProps;
   var after = vendetta.patcher.after;
+  var instead = vendetta.patcher.instead;
   var showToast = vendetta.ui.toasts.showToast;
   var getAssetIDByName = vendetta.ui.assets.getAssetIDByName;
 
@@ -638,14 +639,9 @@ export default function larpFactory(vendetta) {
 
   function shouldWrapUserForProxy(user) {
     if (!user) return false;
-    if (getUsernameSpoofReplace(user)) return true;
-    if (parseAccountDateIsoMs(storage.spoofAccountDateIso) == null) return false;
-    var cur =
-      UserStoreRef &&
-      UserStoreRef.getCurrentUser &&
-      UserStoreRef.getCurrentUser();
-    if (!cur || cur.id == null || user.id == null) return false;
-    return String(user.id) === String(cur.id);
+    // Date spoofing is now handled by the extractTimestamp patch, so the proxy
+    // is only needed for username spoofing.
+    return getUsernameSpoofReplace(user) != null;
   }
 
   function buildUserProxy(user) {
@@ -654,23 +650,6 @@ export default function larpFactory(vendetta) {
 
     var proxy = new Proxy(user, {
       get: function (t, p, recv) {
-        var cur =
-          UserStoreRef &&
-          UserStoreRef.getCurrentUser &&
-          UserStoreRef.getCurrentUser();
-        var spoofCreatedMs = parseAccountDateIsoMs(storage.spoofAccountDateIso);
-        if (
-          spoofCreatedMs != null &&
-          cur &&
-          cur.id != null &&
-          t &&
-          t.id != null &&
-          String(t.id) === String(cur.id)
-        ) {
-          if (p === "createdTimestamp" || p === "createdAtTimestamp") return spoofCreatedMs;
-          if (p === "createdAt" || p === "created_at") return new Date(spoofCreatedMs);
-        }
-
         if (!getUsernameSpoofReplace(t)) return Reflect.get(t, p, recv);
         var replace = getUsernameSpoofReplace(t);
 
@@ -690,27 +669,6 @@ export default function larpFactory(vendetta) {
         return Reflect.ownKeys(t);
       },
       getOwnPropertyDescriptor: function (t, p) {
-        var cur =
-          UserStoreRef &&
-          UserStoreRef.getCurrentUser &&
-          UserStoreRef.getCurrentUser();
-        var spoofCreatedMs = parseAccountDateIsoMs(storage.spoofAccountDateIso);
-        if (
-          spoofCreatedMs != null &&
-          cur &&
-          cur.id != null &&
-          t &&
-          t.id != null &&
-          String(t.id) === String(cur.id)
-        ) {
-          if (p === "createdTimestamp" || p === "createdAtTimestamp") {
-            return { configurable: true, enumerable: true, value: spoofCreatedMs };
-          }
-          if (p === "createdAt" || p === "created_at") {
-            return { configurable: true, enumerable: true, value: new Date(spoofCreatedMs) };
-          }
-        }
-
         if (!getUsernameSpoofReplace(t)) return Reflect.getOwnPropertyDescriptor(t, p);
         var replace = getUsernameSpoofReplace(t);
         if (p === "username") {
@@ -774,75 +732,55 @@ export default function larpFactory(vendetta) {
     }
   }
 
+  // Account-creation date spoof.
+  // Clean, canonical approach (ported from fake-account-date): patch the single
+  // SnowflakeUtils.extractTimestamp method instead of scanning every module.
+  // Discord derives the visible "member since" / creation date from this, so
+  // overriding it for our own user id is enough — and avoids the heavy findAll
+  // scan + Proxy hacks that were crashing the client.
+  var DISCORD_EPOCH = 1420070400000;
+
+  function getSpoofTimestampMs() {
+    var ms = parseAccountDateIsoMs(storage.spoofAccountDateIso);
+    if (ms == null) return null;
+    if (ms < DISCORD_EPOCH) return DISCORD_EPOCH;
+    return ms;
+  }
+
   function patchSnowflakeConvertersForAccountDate() {
     try {
-      var findAll = vendetta.metro.findAll;
-      if (typeof findAll !== "function") return;
-      var epochRe = /1420070400000/;
-      var shiftRe = />>\s*22|<<\s*22n|\*\s*4194304|4423680|\/\s*4194304/;
-      var maxPatches = 14;
-      var patched = 0;
+      if (typeof instead !== "function") return;
 
-      var mods = findAll(function (exp) {
-        if (!exp || typeof exp !== "object") return false;
-        for (var k in exp) {
-          try {
-            if (!Object.prototype.hasOwnProperty.call(exp, k)) continue;
-            if (typeof k !== "string") continue;
-            var v = exp[k];
-            if (typeof v !== "function") continue;
-            var fs = Function.prototype.toString.call(v);
-            if (!epochRe.test(fs) || !shiftRe.test(fs)) continue;
-            if (fs.length > 2200) continue;
-            return true;
-          } catch (_e0) {}
-        }
-        return false;
-      });
-      if (!mods || !mods.length) return;
-
-      for (var mi = 0; mi < mods.length && patched < maxPatches; mi++) {
-        var exp = mods[mi];
-        if (!exp || typeof exp !== "object") continue;
-        for (var k in exp) {
-          if (patched >= maxPatches) break;
-          try {
-            if (!Object.prototype.hasOwnProperty.call(exp, k)) continue;
-            if (typeof k !== "string") continue;
-            var v = exp[k];
-            if (typeof v !== "function") continue;
-            var fs = Function.prototype.toString.call(v);
-            if (!epochRe.test(fs) || !shiftRe.test(fs)) continue;
-            if (fs.length > 2200) continue;
-
-            unpatches.push(
-              after(k, exp, function (args, ret) {
-                var ms = parseAccountDateIsoMs(storage.spoofAccountDateIso);
-                if (ms == null) return ret;
-                var cur =
-                  UserStoreRef &&
-                  UserStoreRef.getCurrentUser &&
-                  UserStoreRef.getCurrentUser();
-                if (!cur || cur.id == null) return ret;
-                var sid = null;
-                if (args && args.length) {
-                  var a0 = args[0];
-                  if (typeof a0 === "bigint") sid = String(a0);
-                  else if (typeof a0 === "string" && /^\d{10,30}$/.test(a0)) sid = a0;
-                  else if (typeof a0 === "number" && isFinite(a0)) sid = String(Math.trunc(a0));
-                  else if (a0 != null && a0.id != null) {
-                    var ids = String(a0.id);
-                    if (/^\d{10,30}$/.test(ids)) sid = ids;
-                  }
-                }
-                if (sid != null && String(sid) === String(cur.id)) return ms;
-                return ret;
-              })
-            );
-            patched++;
-          } catch (_e1) {}
-        }
+      var SnowflakeUtils =
+        findByProps("extractTimestamp", "fromTimestamp") ||
+        findByProps("extractTimestamp");
+      if (!SnowflakeUtils || typeof SnowflakeUtils.extractTimestamp !== "function") {
+        return;
       }
+
+      unpatches.push(
+        instead("extractTimestamp", SnowflakeUtils, function (args, orig) {
+          try {
+            var ms = getSpoofTimestampMs();
+            if (ms != null) {
+              var cur =
+                UserStoreRef &&
+                UserStoreRef.getCurrentUser &&
+                UserStoreRef.getCurrentUser();
+              var snowflake = args && args[0];
+              if (
+                cur &&
+                cur.id != null &&
+                snowflake != null &&
+                String(snowflake) === String(cur.id)
+              ) {
+                return ms;
+              }
+            }
+          } catch (_e) {}
+          return orig.apply(SnowflakeUtils, args);
+        })
+      );
     } catch (e) {
       console.error("[Larp] patchSnowflakeConvertersForAccountDate failed", e);
     }
@@ -1131,15 +1069,22 @@ export default function larpFactory(vendetta) {
     var force = s[1];
 
     var C = {
-      bg: "#313338",
-      card: "#2b2d31",
+      bg: "#1a1b1e",
+      card: "#26282c",
+      cardBorder: "#34373c",
       inset: "#1e1f22",
-      line: "#1e1f22",
-      muted: "#b5bac1",
-      text: "#dbdee1",
+      inputBorder: "#3a3d43",
+      line: "#33363b",
+      muted: "#9aa0a8",
+      faint: "#72767d",
+      text: "#f2f3f5",
       accent: "#5865f2",
+      accentSoft: "#5865f226",
+      success: "#23a55a",
       danger: "#f23f43",
-      link: "#00a8fc"
+      dangerSoft: "#f23f4322",
+      switchOff: "#4a4d54",
+      knob: "#ffffff"
     };
 
     function refresh() {
@@ -1163,96 +1108,121 @@ export default function larpFactory(vendetta) {
       } catch (_) {}
     }
 
-    var matchValue = storage.matchUsername || "";
-    var replaceValue = storage.replaceUsername || "";
+    // ---- reusable bits --------------------------------------------------
+    function pill(text, fg, bg) {
+      return React.createElement(View, {
+        style: {
+          backgroundColor: bg, paddingHorizontal: 9, paddingVertical: 3,
+          borderRadius: 999, alignSelf: "flex-start"
+        }
+      }, React.createElement(Text, {
+        style: { color: fg, fontSize: 11, fontWeight: "700" }
+      }, text));
+    }
 
-    function section(title, body) {
-      return React.createElement(View, { style: { marginBottom: 16 } },
-        React.createElement(Text, {
-          style: {
-            color: C.muted,
-            fontSize: 12,
-            fontWeight: "600",
-            marginBottom: 6
-          }
-        }, title),
+    function iosSwitch(on) {
+      return React.createElement(View, {
+        style: {
+          width: 46, height: 28, borderRadius: 14,
+          backgroundColor: on ? C.accent : C.switchOff,
+          padding: 3, flexDirection: "row",
+          justifyContent: on ? "flex-end" : "flex-start", alignItems: "center"
+        }
+      }, React.createElement(View, {
+        style: { width: 22, height: 22, borderRadius: 11, backgroundColor: C.knob }
+      }));
+    }
+
+    function checkDot(on) {
+      return React.createElement(View, {
+        style: {
+          width: 24, height: 24, borderRadius: 12, borderWidth: 2,
+          borderColor: on ? C.accent : C.switchOff,
+          backgroundColor: on ? C.accent : "transparent",
+          alignItems: "center", justifyContent: "center"
+        }
+      }, on ? React.createElement(Text, {
+        style: { color: "#fff", fontSize: 13, fontWeight: "800" }
+      }, "✓") : null);
+    }
+
+    function sectionCard(title, rightNode, body) {
+      return React.createElement(View, { style: { marginBottom: 18 } },
+        React.createElement(View, {
+          style: { flexDirection: "row", alignItems: "center", marginBottom: 8, paddingHorizontal: 4 }
+        },
+          React.createElement(Text, {
+            style: { color: C.muted, fontSize: 12, fontWeight: "700", letterSpacing: 0.8, flex: 1 }
+          }, String(title).toUpperCase()),
+          rightNode || null
+        ),
         React.createElement(View, {
           style: {
-            backgroundColor: C.card,
-            borderRadius: 8,
-            borderWidth: 1,
-            borderColor: "#202225",
-            overflow: "hidden"
+            backgroundColor: C.card, borderRadius: 14,
+            borderWidth: 1, borderColor: C.cardBorder, overflow: "hidden"
           }
         }, body)
       );
     }
 
-    function field(label, value, key, isFirst) {
+    function inputField(label, value, onChange, opts) {
+      opts = opts || {};
       return React.createElement(View, {
         style: {
-          paddingHorizontal: 12,
-          paddingVertical: 12,
-          borderTopWidth: isFirst ? 0 : 1,
-          borderTopColor: C.line
+          paddingHorizontal: 14, paddingTop: 12,
+          paddingBottom: opts.last ? 14 : 12,
+          borderTopWidth: opts.first ? 0 : 1, borderTopColor: C.line
         }
       },
         React.createElement(Text, {
-          style: { color: C.muted, fontSize: 12, marginBottom: 6, fontWeight: "600" }
+          style: { color: C.muted, fontSize: 12, fontWeight: "600", marginBottom: 7 }
         }, label),
         React.createElement(TextInput, {
           style: {
-            backgroundColor: C.inset,
-            color: C.text,
-            borderRadius: 6,
-            borderWidth: 1,
-            borderColor: "#111214",
-            paddingHorizontal: 10,
-            paddingVertical: 9,
-            fontSize: 15
+            backgroundColor: C.inset, color: C.text, borderRadius: 10,
+            borderWidth: 1, borderColor: C.inputBorder,
+            paddingHorizontal: 12, paddingVertical: 10, fontSize: 15
           },
-          placeholder: label,
-          placeholderTextColor: "#6d6f78",
-          value: value,
+          placeholder: opts.placeholder || label,
+          placeholderTextColor: C.faint,
+          value: value == null ? "" : String(value),
           autoCorrect: false,
           autoCapitalize: "none",
-          onChangeText: function (v) {
-            storage[key] = v;
-            refresh();
-          }
-        })
+          onChangeText: onChange
+        }),
+        opts.hint ? React.createElement(Text, {
+          style: { color: C.faint, fontSize: 11, marginTop: 7, lineHeight: 15 }
+        }, opts.hint) : null
       );
     }
 
-    function badgeRow(b) {
-      var on = !!storage.badges[b.id];
+    function badgeRow(map, b, keyPrefix, first) {
+      var on = !!map[b.id];
       return React.createElement(Pressable, {
-        key: b.id,
+        key: keyPrefix + b.id,
         onPress: function () {
-          storage.badges[b.id] = !on;
+          map[b.id] = !on;
           refresh();
           try {
             showToast((on ? "Removed " : "Added ") + b.label, getAssetIDByName(on ? "Small" : "Check"));
           } catch (_) {}
         },
         style: {
-          flexDirection: "row",
-          alignItems: "center",
-          paddingHorizontal: 12,
-          paddingVertical: 9,
-          borderTopWidth: 1,
-          borderTopColor: C.line,
-          backgroundColor: on ? "#383a40" : "transparent"
+          flexDirection: "row", alignItems: "center",
+          paddingHorizontal: 14, paddingVertical: 11,
+          borderTopWidth: first ? 0 : 1, borderTopColor: C.line,
+          backgroundColor: on ? C.accentSoft : "transparent",
+          borderLeftWidth: 3, borderLeftColor: on ? C.accent : "transparent"
         }
       },
-        React.createElement(Text, { style: { color: C.text, fontSize: 15, flex: 1 } }, b.label),
         React.createElement(Text, {
-          style: { color: on ? C.accent : C.muted, fontSize: 13, marginLeft: 6 }
-        }, on ? "✓" : "")
+          style: { color: on ? C.text : C.muted, fontSize: 15, flex: 1, fontWeight: on ? "600" : "400" }
+        }, b.label),
+        checkDot(on)
       );
     }
 
-    function hideToggle(key, label, noTop) {
+    function toggleRow(key, label, sub, first) {
       var on = !!storage.hideNative[key];
       return React.createElement(Pressable, {
         key: key,
@@ -1261,231 +1231,253 @@ export default function larpFactory(vendetta) {
           refresh();
         },
         style: {
-          flexDirection: "row",
-          alignItems: "center",
-          paddingHorizontal: 12,
-          paddingVertical: 11,
-          borderTopWidth: noTop ? 0 : 1,
-          borderTopColor: C.line
+          flexDirection: "row", alignItems: "center",
+          paddingHorizontal: 14, paddingVertical: 12,
+          borderTopWidth: first ? 0 : 1, borderTopColor: C.line
         }
       },
-        React.createElement(Text, {
-          style: { color: on ? C.accent : C.muted, fontSize: 14, width: 20, marginRight: 6 }
-        }, on ? "☑" : "☐"),
-        React.createElement(Text, { style: { color: C.text, fontSize: 15, flex: 1 } }, label)
+        React.createElement(View, { style: { flex: 1, marginRight: 12 } },
+          React.createElement(Text, { style: { color: C.text, fontSize: 15 } }, label),
+          sub ? React.createElement(Text, {
+            style: { color: C.faint, fontSize: 11, marginTop: 2 }
+          }, sub) : null
+        ),
+        iosSwitch(on)
       );
     }
 
-    var primaryBadgesBlock = React.createElement(View, null,
+    function primaryButton(label, onPress) {
+      return React.createElement(Pressable, {
+        onPress: onPress,
+        style: {
+          backgroundColor: C.accent, borderRadius: 12,
+          paddingVertical: 13, alignItems: "center", marginTop: 2
+        }
+      }, React.createElement(Text, {
+        style: { color: "#fff", fontWeight: "700", fontSize: 15 }
+      }, label));
+    }
+
+    function dangerButton(label, onPress) {
+      return React.createElement(Pressable, {
+        onPress: onPress,
+        style: {
+          backgroundColor: C.dangerSoft, borderRadius: 12, borderWidth: 1,
+          borderColor: C.danger, paddingVertical: 12, alignItems: "center"
+        }
+      }, React.createElement(Text, {
+        style: { color: C.danger, fontWeight: "700", fontSize: 14 }
+      }, label));
+    }
+
+    function datePreview(v) {
+      var ms = parseAccountDateIsoMs(v);
+      if (ms == null) return v && String(v).trim() ? "Invalid date format" : "No date set";
+      try {
+        return new Date(ms).toLocaleDateString(undefined, {
+          year: "numeric", month: "long", day: "numeric"
+        });
+      } catch (_) {
+        return new Date(ms).toISOString().slice(0, 10);
+      }
+    }
+
+    // ---- counts ---------------------------------------------------------
+    var activeBadgeCount = 0;
+    for (var _bk in storage.badges) {
+      if (storage.badges[_bk]) activeBadgeCount++;
+    }
+    var activeHideCount = 0;
+    var _hideKeys = ["quest", "orb", "nitro", "boost", "orbBalance", "levelLeaf", "legacyUsername"];
+    for (var _hi = 0; _hi < _hideKeys.length; _hi++) {
+      if (storage.hideNative[_hideKeys[_hi]]) activeHideCount++;
+    }
+
+    // ---- header ---------------------------------------------------------
+    var header = React.createElement(View, {
+      style: {
+        backgroundColor: C.card, borderRadius: 16, borderWidth: 1,
+        borderColor: C.cardBorder, padding: 16, marginBottom: 20,
+        flexDirection: "row", alignItems: "center"
+      }
+    },
       React.createElement(View, {
-        style: { paddingHorizontal: 12, paddingTop: 10, paddingBottom: 6, borderBottomWidth: 1, borderBottomColor: C.line }
-      }, React.createElement(Text, { style: { color: C.muted, fontSize: 12 } }, "Primary account")),
-      BADGES.map(badgeRow)
+        style: {
+          width: 44, height: 44, borderRadius: 13, backgroundColor: C.accentSoft,
+          alignItems: "center", justifyContent: "center", marginRight: 13
+        }
+      }, React.createElement(Text, { style: { fontSize: 22 } }, "🛡️")),
+      React.createElement(View, { style: { flex: 1 } },
+        React.createElement(Text, {
+          style: { color: C.text, fontSize: 19, fontWeight: "800" }
+        }, "Privacy Settings"),
+        React.createElement(Text, {
+          style: { color: C.muted, fontSize: 12, marginTop: 3, lineHeight: 16 }
+        }, "Client-side only — nothing ever leaves your device.")
+      )
     );
 
+    // ---- username -------------------------------------------------------
+    var usernameBlock = React.createElement(View, null,
+      inputField("Match username (without @)", storage.matchUsername || "", function (v) {
+        storage.matchUsername = v; refresh();
+      }, { first: true, placeholder: "your_current_handle" }),
+      inputField("Display as @handle", storage.replaceUsername || "", function (v) {
+        storage.replaceUsername = v; refresh();
+      }, { last: true, placeholder: "fake_handle", hint: "Only changes how your handle looks in your own client." })
+    );
+
+    // ---- other accounts -------------------------------------------------
     var oth = storage.otherProfiles || [];
     var otherProfilesBlock = React.createElement(View, null,
+      oth.length === 0 ? React.createElement(View, {
+        style: { paddingHorizontal: 14, paddingVertical: 16, alignItems: "center" }
+      }, React.createElement(Text, {
+        style: { color: C.faint, fontSize: 13 }
+      }, "No extra accounts configured.")) : null,
       oth.map(function (_op, oi) {
         var op = oth[oi];
         if (!op || typeof op !== "object") return null;
         if (typeof op.badges !== "object" || op.badges === null) op.badges = {};
 
-        function otherField(label, val, opKey, firstRow) {
-          return React.createElement(View, {
-            style: {
-              paddingHorizontal: 12,
-              paddingVertical: 10,
-              borderTopWidth: firstRow ? 0 : 1,
-              borderTopColor: C.line
-            }
-          },
-            React.createElement(Text, {
-              style: { color: C.muted, fontSize: 12, marginBottom: 5, fontWeight: "600" }
-            }, label),
-            React.createElement(TextInput, {
-              style: {
-                backgroundColor: C.inset,
-                color: C.text,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: "#111214",
-                paddingHorizontal: 10,
-                paddingVertical: 8,
-                fontSize: 15
-              },
-              placeholder: label,
-              placeholderTextColor: "#6d6f78",
-              value: val == null ? "" : String(val),
-              autoCorrect: false,
-              autoCapitalize: "none",
-              onChangeText: function (v) {
-                op[opKey] = v;
-                refresh();
-              }
-            })
-          );
-        }
-
-        function otherBadgeRow(b) {
-          var on = !!op.badges[b.id];
-          return React.createElement(Pressable, {
-            key: "o" + oi + "-" + b.id,
-            onPress: function () {
-              op.badges[b.id] = !on;
-              refresh();
-            },
-            style: {
-              flexDirection: "row",
-              alignItems: "center",
-              paddingHorizontal: 12,
-              paddingVertical: 9,
-              borderTopWidth: 1,
-              borderTopColor: C.line,
-              backgroundColor: on ? "#383a40" : "transparent"
-            }
-          },
-            React.createElement(Text, { style: { color: C.text, fontSize: 14, flex: 1 } }, b.label),
-            React.createElement(Text, {
-              style: { color: on ? C.accent : C.muted, fontSize: 13, marginLeft: 6 }
-            }, on ? "✓" : "")
-          );
-        }
-
         return React.createElement(View, {
           key: "otherprof-" + oi,
-          style: {
-            borderTopWidth: oi > 0 ? 1 : 0,
-            borderTopColor: C.line,
-            paddingBottom: 4
-          }
+          style: { borderTopWidth: oi > 0 ? 1 : 0, borderTopColor: C.line }
         },
-          React.createElement(Text, {
-            style: { color: C.text, fontWeight: "600", fontSize: 14, paddingHorizontal: 12, paddingTop: 10, paddingBottom: 5 }
-          }, "Account " + (oi + 1)),
-          otherField("User ID (optional)", op.userId || "", "userId", true),
-          otherField("Match username", op.matchUsername || "", "matchUsername"),
-          otherField("Replace @handle", op.replaceUsername || "", "replaceUsername"),
-          React.createElement(Text, {
-            style: { color: C.muted, fontSize: 11, paddingHorizontal: 12, marginTop: 4, marginBottom: 2 }
-          }, "Badges"),
-          BADGES.map(otherBadgeRow),
-          React.createElement(Pressable, {
-            onPress: function () {
-              storage.otherProfiles.splice(oi, 1);
-              refresh();
-            },
+          React.createElement(View, {
             style: {
-              marginHorizontal: 10,
-              marginTop: 6,
-              marginBottom: 6,
-              paddingVertical: 9,
-              alignItems: "center"
+              flexDirection: "row", alignItems: "center",
+              paddingHorizontal: 14, paddingTop: 12, paddingBottom: 4
             }
-          }, React.createElement(Text, { style: { color: C.danger, fontWeight: "600", fontSize: 14 } }, "Remove"))
+          },
+            React.createElement(Text, {
+              style: { color: C.text, fontWeight: "700", fontSize: 14, flex: 1 }
+            }, "Account " + (oi + 1)),
+            React.createElement(Pressable, {
+              onPress: function () {
+                storage.otherProfiles.splice(oi, 1);
+                refresh();
+              },
+              style: { paddingHorizontal: 6, paddingVertical: 2 }
+            }, React.createElement(Text, {
+              style: { color: C.danger, fontWeight: "600", fontSize: 13 }
+            }, "Remove"))
+          ),
+          inputField("User ID (optional)", op.userId || "", function (v) {
+            op.userId = v; refresh();
+          }, { first: true }),
+          inputField("Match username", op.matchUsername || "", function (v) {
+            op.matchUsername = v; refresh();
+          }),
+          inputField("Display as @handle", op.replaceUsername || "", function (v) {
+            op.replaceUsername = v; refresh();
+          }),
+          React.createElement(Text, {
+            style: { color: C.muted, fontSize: 11, fontWeight: "700", letterSpacing: 0.5, paddingHorizontal: 14, marginTop: 8, marginBottom: 2 }
+          }, "BADGES"),
+          BADGES.map(function (b, bi) {
+            return badgeRow(op.badges, b, "o" + oi + "-", bi === 0);
+          }),
+          React.createElement(View, { style: { height: 6 } })
         );
       }),
-      React.createElement(Pressable, {
-        onPress: function () {
+      React.createElement(View, { style: { padding: 12, borderTopWidth: oth.length ? 1 : 0, borderTopColor: C.line } },
+        primaryButton("+ Add account", function () {
           storage.otherProfiles.push({
-            userId: "",
-            matchUsername: "",
-            replaceUsername: "",
-            badges: {}
+            userId: "", matchUsername: "", replaceUsername: "", badges: {}
           });
           refresh();
-        },
+        })
+      )
+    );
+
+    // ---- member since ---------------------------------------------------
+    var memberSinceBlock = React.createElement(View, null,
+      inputField("Creation date", storage.spoofAccountDateIso || "", function (v) {
+        storage.spoofAccountDateIso = v; refresh();
+      }, { first: true, last: true, placeholder: "2015-05-13  or  13/05/2015", hint: "ISO (YYYY-MM-DD) or DD/MM/YYYY. Leave empty to disable." }),
+      React.createElement(View, {
         style: {
-          borderTopWidth: oth.length ? 1 : 0,
-          borderTopColor: C.line,
-          paddingVertical: 12,
-          alignItems: "center"
+          flexDirection: "row", alignItems: "center",
+          paddingHorizontal: 14, paddingVertical: 12,
+          borderTopWidth: 1, borderTopColor: C.line
         }
-      }, React.createElement(Text, { style: { color: C.link, fontWeight: "600", fontSize: 15 } }, "Add account"))
+      },
+        React.createElement(Text, { style: { color: C.muted, fontSize: 13, flex: 1 } }, "Preview"),
+        React.createElement(Text, {
+          style: { color: parseAccountDateIsoMs(storage.spoofAccountDateIso) != null ? C.success : C.faint, fontSize: 13, fontWeight: "600" }
+        }, datePreview(storage.spoofAccountDateIso))
+      )
+    );
+
+    // ---- primary badges -------------------------------------------------
+    var primaryBadgesBlock = React.createElement(View, null,
+      BADGES.map(function (b, bi) {
+        return badgeRow(storage.badges, b, "p-", bi === 0);
+      })
+    );
+
+    // ---- hide native ----------------------------------------------------
+    var hideBlock = React.createElement(View, null,
+      toggleRow("quest", "Quest", "Hide \"Completed a Quest\" badge", true),
+      toggleRow("orb", "Orb badge", null),
+      toggleRow("nitro", "Nitro / tenure", null),
+      toggleRow("boost", "Server boost", null),
+      toggleRow("orbBalance", "Orb balance row", null),
+      toggleRow("levelLeaf", "Level leaf / April Fools", null),
+      toggleRow("legacyUsername", "Originally known as", null),
+      React.createElement(View, {
+        style: { paddingHorizontal: 14, paddingVertical: 12, borderTopWidth: 1, borderTopColor: C.line }
+      },
+        React.createElement(Text, {
+          style: { color: C.muted, fontSize: 12, fontWeight: "600", marginBottom: 7 }
+        }, "Hide if badge id contains"),
+        React.createElement(TextInput, {
+          style: {
+            backgroundColor: C.inset, color: C.text, borderRadius: 10,
+            borderWidth: 1, borderColor: C.inputBorder,
+            paddingHorizontal: 12, paddingVertical: 10, fontSize: 15
+          },
+          placeholder: "space or comma separated",
+          placeholderTextColor: C.faint,
+          value: storage.hideNative.idSubstrings || "",
+          autoCorrect: false,
+          autoCapitalize: "none",
+          onChangeText: function (v) {
+            storage.hideNative.idSubstrings = v;
+            refresh();
+          }
+        })
+      )
     );
 
     return React.createElement(ScrollView, {
       style: { flex: 1, backgroundColor: C.bg },
-      contentContainerStyle: { padding: 16, paddingBottom: 64 }
+      contentContainerStyle: { padding: 16, paddingBottom: 72 }
     },
-      React.createElement(Text, {
-        style: { color: C.text, fontSize: 20, fontWeight: "700" }
-      }, "Privacy Settings"),
-      React.createElement(Text, {
-        style: { color: C.muted, fontSize: 13, marginTop: 2, marginBottom: 16 }
-      }, "Client-side only. Nothing is sent to Discord."),
-
-      section(
-        "Username",
-        React.createElement(View, null, [
-          field("Match (without @)", matchValue, "matchUsername", true),
-          field("Show as @handle", replaceValue, "replaceUsername")
-        ])
-      ),
-
-      section("Other accounts", otherProfilesBlock),
-
-      section(
-        "Member since",
-        field("Date (ISO or DD/MM/YYYY)", storage.spoofAccountDateIso || "", "spoofAccountDateIso", true)
-      ),
-
-      section("Badges", primaryBadgesBlock),
-
-      section(
-        "Hide native (local)",
-        React.createElement(View, null, [
-          hideToggle("quest", "Quest", true),
-          hideToggle("orb", "Orb badge"),
-          hideToggle("nitro", "Nitro / tenure"),
-          hideToggle("boost", "Server boost"),
-          hideToggle("orbBalance", "Orb balance row"),
-          hideToggle("levelLeaf", "Level leaf / April Fools"),
-          hideToggle("legacyUsername", "Originally known as"),
-          React.createElement(View, {
-            style: { paddingHorizontal: 12, paddingVertical: 11, borderTopWidth: 1, borderTopColor: C.line }
-          },
-            React.createElement(Text, {
-              style: { color: C.muted, fontSize: 12, marginBottom: 6, fontWeight: "600" }
-            }, "Hide if badge id contains"),
-            React.createElement(TextInput, {
-              style: {
-                backgroundColor: C.inset,
-                color: C.text,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: "#111214",
-                paddingHorizontal: 10,
-                paddingVertical: 9,
-                fontSize: 15
-              },
-              placeholder: "space or comma separated",
-              placeholderTextColor: "#6d6f78",
-              value: storage.hideNative.idSubstrings || "",
-              autoCorrect: false,
-              autoCapitalize: "none",
-              onChangeText: function (v) {
-                storage.hideNative.idSubstrings = v;
-                refresh();
-              }
-            })
-          )
-        ])
-      ),
-
-      React.createElement(Pressable, {
-        onPress: function () {
+      header,
+      sectionCard("Username", null, usernameBlock),
+      sectionCard("Other accounts",
+        oth.length ? pill(String(oth.length), C.accent, C.accentSoft) : null,
+        otherProfilesBlock),
+      sectionCard("Member since",
+        parseAccountDateIsoMs(storage.spoofAccountDateIso) != null ? pill("ON", C.success, "#23a55a22") : null,
+        memberSinceBlock),
+      sectionCard("Badges",
+        activeBadgeCount ? pill(String(activeBadgeCount) + " active", C.accent, C.accentSoft) : null,
+        primaryBadgesBlock),
+      sectionCard("Hide native badges",
+        activeHideCount ? pill(String(activeHideCount) + " on", C.accent, C.accentSoft) : null,
+        hideBlock),
+      React.createElement(View, { style: { marginTop: 4 } },
+        dangerButton("Clear all spoof badges", function () {
           storage.badges = {};
           refresh();
           try {
             showToast("Cleared", getAssetIDByName("trash"));
           } catch (_) {}
-        },
-        style: {
-          marginTop: 8,
-          paddingVertical: 12,
-          alignItems: "center"
-        }
-      }, React.createElement(Text, { style: { color: C.danger, fontWeight: "600", fontSize: 14 } }, "Clear all spoof badges"))
+        })
+      )
     );
   }
 
@@ -1497,7 +1489,6 @@ export default function larpFactory(vendetta) {
       } catch (_wm) {}
       patchUsername();
       patchSnowflakeConvertersForAccountDate();
-      patchUserProfileRecordMemberSince();
       patchBadges();
       patchBadgeIconsViaJsx();
     },
