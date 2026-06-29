@@ -123,14 +123,46 @@ jobs:
           echo "Using manually provided ipa_url"
           curl -fL --retry 3 --retry-delay 5 -o discord.ipa "${{ inputs.ipa_url }}"
 
-      - name: Auto-fetch latest decrypted Discord IPA
+      - name: Auto-fetch most recent decrypted Discord IPA
         if: ${{ inputs.ipa_url == '' }}
-        uses: level3tjg/decryptedappstore-action@main
-        with:
-          appstore_url: "https://apps.apple.com/us/app/discord-talk-play-hang-out/id985746746"
-          path: discord.ipa
-          version: latest-available
-          token: ${{ secrets.DECRYPTEDAPPSTORE_TOKEN }}
+        run: |
+          # Try a descending list of known-decrypted Discord builds and keep the
+          # first one that actually downloads as a valid IPA. aspy.dev serves
+          # stable builds by version only; bwlok.dev is the final fallback.
+          LATEST="${{ steps.discord_latest.outputs.version }}"
+          CANDIDATES=(
+            "https://ipa.aspy.dev/discord/stable/Discord_${LATEST}.ipa"
+            "https://ipa.aspy.dev/discord/stable/Discord_325.0.ipa"
+            "https://ipa.aspy.dev/discord/stable/Discord_324.0.ipa"
+            "https://ipa.aspy.dev/discord/stable/Discord_323.0.ipa"
+            "https://ipa.aspy.dev/discord/stable/Discord_322.0.ipa"
+            "https://ipa.aspy.dev/discord/stable/Discord_320.1.ipa"
+            "https://ipa.aspy.dev/discord/stable/Discord_319.0.ipa"
+            "https://ipa.aspy.dev/discord/stable/Discord_318.0.ipa"
+            "https://ipa.aspy.dev/discord/stable/Discord_315.0.ipa"
+            "https://ipa.bwlok.dev/com.hammerandchisel.discord/Discord_305.1_88876.ipa"
+          )
+          for url in "${CANDIDATES[@]}"; do
+            echo "::group::Trying $url"
+            if curl -fL --retry 2 --retry-delay 3 --max-time 900 -o discord.ipa "$url"; then
+              TYPE=$(file --mime-type -b discord.ipa)
+              if [ "$TYPE" = "application/zip" ] || [ "$TYPE" = "application/x-ios-app" ]; then
+                echo "Got valid decrypted IPA from: $url"
+                echo "::endgroup::"
+                break
+              fi
+              echo "Downloaded file is not a valid IPA ($TYPE), skipping"
+              rm -f discord.ipa
+            else
+              echo "Could not download, trying next"
+              rm -f discord.ipa
+            fi
+            echo "::endgroup::"
+          done
+          if [ ! -f discord.ipa ]; then
+            echo "::error::No decrypted Discord IPA could be fetched from known sources. Provide 'ipa_url' manually."
+            exit 1
+          fi
 
       - name: Validate IPA
         run: |
