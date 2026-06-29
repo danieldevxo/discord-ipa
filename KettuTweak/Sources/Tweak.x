@@ -50,110 +50,22 @@ id                    gBridge        = nil;
     BunnyLog(@"Injecting loader");
     %orig(patchData, source, YES);
 
-    __block NSData *bundle =
-        [NSData dataWithContentsOfURL:[pyoncordDirectory URLByAppendingPathComponent:@"bundle.js"]];
-
-    dispatch_group_t group = dispatch_group_create();
-    dispatch_group_enter(group);
-
-    NSURL *bundleUrl;
-    if (loaderConfig.customLoadUrlEnabled && loaderConfig.customLoadUrl)
+    // The JS bundle is embedded directly inside the IPA (shipped in
+    // BunnyResources.bundle as "bundle.js"). Nothing is ever fetched from the
+    // network, and there is no custom-URL override — everything is self-contained.
+    NSData *bundle = nil;
+    NSURL  *embeddedBundleUrl = [bunnyPatchesBundle URLForResource:@"bundle" withExtension:@"js"];
+    if (embeddedBundleUrl)
     {
-        bundleUrl = loaderConfig.customLoadUrl;
-        BunnyLog(@"Using custom load URL: %@", bundleUrl.absoluteString);
-    }
-    else
-    {
-        bundleUrl = [NSURL
-            URLWithString:@"https://codeberg.org/cocobo1/Kettu/raw/branch/dist/kettu.min.js"];
-        BunnyLog(@"Using default bundle URL: %@", bundleUrl.absoluteString);
+        bundle = [NSData dataWithContentsOfURL:embeddedBundleUrl];
+        BunnyLog(@"Loaded embedded bundle (%lu bytes) from %@",
+                 (unsigned long) bundle.length, embeddedBundleUrl.path);
     }
 
-    NSMutableURLRequest *bundleRequest =
-        [NSMutableURLRequest requestWithURL:bundleUrl
-                                cachePolicy:NSURLRequestReloadIgnoringLocalAndRemoteCacheData
-                            timeoutInterval:3.0];
-
-    NSString *bundleEtag = [NSString
-        stringWithContentsOfURL:[pyoncordDirectory URLByAppendingPathComponent:@"etag.txt"]
-                       encoding:NSUTF8StringEncoding
-                          error:nil];
-    if (bundleEtag && bundle)
+    if (!bundle)
     {
-        [bundleRequest setValue:bundleEtag forHTTPHeaderField:@"If-None-Match"];
+        BunnyLog(@"ERROR: embedded bundle.js missing from BunnyResources.bundle");
     }
-
-    NSURLSession *session            = [NSURLSession
-        sessionWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration]];
-    __block BOOL  downloadSuccessful = NO;
-
-    [[session
-        dataTaskWithRequest:bundleRequest
-          completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-              if ([response isKindOfClass:[NSHTTPURLResponse class]])
-              {
-                  NSHTTPURLResponse *httpResponse = (NSHTTPURLResponse *) response;
-                  if (httpResponse.statusCode == 200 && data && data.length > 0)
-                  {
-                      bundle             = data;
-                      downloadSuccessful = YES;
-                      [bundle
-                          writeToURL:[pyoncordDirectory URLByAppendingPathComponent:@"bundle.js"]
-                          atomically:YES];
-
-                      NSString *etag = [httpResponse.allHeaderFields objectForKey:@"Etag"];
-                      if (etag)
-                      {
-                          [etag
-                              writeToURL:[pyoncordDirectory URLByAppendingPathComponent:@"etag.txt"]
-                              atomically:YES
-                                encoding:NSUTF8StringEncoding
-                                   error:nil];
-                      }
-
-                      BunnyLog(@"Bundle download successful, cleaning up backup");
-                      cleanupBundleBackup();
-                  }
-                  else if (httpResponse.statusCode == 304)
-                  {
-                      BunnyLog(@"Bundle not modified (304), cleaning up backup");
-                      downloadSuccessful = YES;
-                      cleanupBundleBackup();
-                  }
-                  else
-                  {
-                      BunnyLog(@"Bundle download failed with status: %ld",
-                               (long) httpResponse.statusCode);
-                  }
-              }
-              else if (error)
-              {
-                  BunnyLog(@"Bundle download error: %@", error.localizedDescription);
-              }
-
-              if (!downloadSuccessful && !bundle)
-              {
-                  BunnyLog(@"No bundle available, attempting to restore from backup");
-                  if (restoreBundleFromBackup())
-                  {
-                      bundle = [NSData
-                          dataWithContentsOfURL:[pyoncordDirectory
-                                                    URLByAppendingPathComponent:@"bundle.js"]];
-                      if (bundle)
-                      {
-                          BunnyLog(@"Successfully restored bundle from backup");
-                      }
-                  }
-                  else
-                  {
-                      BunnyLog(@"Failed to restore bundle from backup");
-                  }
-              }
-
-              dispatch_group_leave(group);
-          }] resume];
-
-    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
 
     NSData *themeData =
         [NSData dataWithContentsOfURL:[pyoncordDirectory

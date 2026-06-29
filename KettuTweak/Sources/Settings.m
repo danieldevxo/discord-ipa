@@ -9,7 +9,7 @@
 - (instancetype)initWithVersion:(NSString *)version {
     self = [super init];
     if (self) {
-        self.title = [NSString stringWithFormat:@"KettuTweak v%@ Recovery Menu", version];
+        self.title = [NSString stringWithFormat:@"Diagnostics v%@", version];
     }
     return self;
 }

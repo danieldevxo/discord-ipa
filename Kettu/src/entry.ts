@@ -1,5 +1,4 @@
 import type { Metro } from "@metro/types";
-import { version } from "bunny-build-info";
 const { instead } = require("spitroast");
 
 // @ts-ignore - window is defined later in the bundle, so we assign it early
@@ -18,9 +17,8 @@ async function initializeKettu() {
 
         console.log(stack ?? e?.toString?.() ?? e);
         alert([
-            "Failed to load Kettu!\n",
+            "Something went wrong while starting Discord.\n",
             `Build Number: ${ClientInfoManager.getConstants().Build}`,
-            `Kettu: ${version}`,
             stack || e?.toString?.(),
         ].join("\n"));
     }

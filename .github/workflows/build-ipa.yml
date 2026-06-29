@@ -1,18 +1,25 @@
-name: Build Kettu IPA
+name: Build Discord IPA
 
-# Build le tweak KettuTweak avec Theos sur un runner macOS, l'injecte
-# dans un IPA Discord déchiffré fourni en input, et publie l'IPA en artifact.
-# L'IPA produit est non-signé : tu le signes avec Sideloadly (ton Apple ID).
+# Builds the tweak (which now EMBEDS the JS bundle inside the IPA — nothing is
+# fetched at runtime), resolves the latest decrypted Discord iOS IPA, injects
+# the tweak, and publishes the final unsigned IPA as an artifact / release.
+#
+# Discord version resolution:
+#   * The latest version number is read automatically from the iTunes API.
+#   * The decrypted IPA for that version is fetched automatically from the
+#     decryptedappstore scraper (requires the DECRYPTEDAPPSTORE_TOKEN secret).
+#   * You can always override everything by passing `ipa_url` manually.
 
 on:
   workflow_dispatch:
     inputs:
       ipa_url:
-        description: "URL directe d'un IPA Discord DÉCHIFFRÉ (decrypted)"
-        required: true
+        description: "(Optional) Direct URL to a DECRYPTED Discord IPA. Leave empty to auto-fetch the latest version."
+        required: false
         type: string
+        default: ""
       release:
-        description: "Créer une GitHub Release avec l'IPA ?"
+        description: "Create a GitHub Release with the IPA?"
         required: false
         type: boolean
         default: false
@@ -22,15 +29,35 @@ env:
 
 jobs:
   build-tweak:
-    name: Build KettuTweak (.deb)
+    name: Build tweak (.deb) with embedded bundle
     runs-on: macos-15
-    defaults:
-      run:
-        working-directory: ./KettuTweak
 
     steps:
       - name: Checkout monorepo
         uses: actions/checkout@v4
+
+      # -----------------------------------------------------------------
+      # Build the JS bundle and embed it inside the tweak resources so the
+      # final IPA is fully self-contained (no runtime download).
+      # -----------------------------------------------------------------
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install Kettu dependencies
+        working-directory: ./Kettu
+        run: bun install --frozen-lockfile
+
+      - name: Build JS bundle
+        working-directory: ./Kettu
+        run: bun run build
+
+      - name: Embed bundle into tweak resources
+        run: |
+          mkdir -p KettuTweak/Resources
+          cp Kettu/dist/kettu.js KettuTweak/Resources/bundle.js
+          ls -lh KettuTweak/Resources/bundle.js
 
       - name: Cache Theos
         id: cache-theos
@@ -47,6 +74,7 @@ jobs:
         run: echo "PATH=$(brew --prefix make)/libexec/gnubin:$PATH" >> $GITHUB_ENV
 
       - name: Build .deb package
+        working-directory: ./KettuTweak
         run: make package
         env:
           THEOS: ${{ github.workspace }}/theos
@@ -54,7 +82,7 @@ jobs:
       - name: Upload .deb
         uses: actions/upload-artifact@v4
         with:
-          name: kettu-tweak-deb
+          name: tweak-deb
           path: KettuTweak/packages/*-arm64.deb
 
   build-ipa:
@@ -69,15 +97,54 @@ jobs:
       - name: Download tweak artifact
         uses: actions/download-artifact@v4
         with:
-          name: kettu-tweak-deb
+          name: tweak-deb
           path: ./artifacts
 
-      - name: Download Discord IPA
+      # -----------------------------------------------------------------
+      # Resolve the latest Discord iOS version automatically (iTunes API)
+      # -----------------------------------------------------------------
+      - name: Determine latest Discord iOS version (iTunes API)
+        id: discord_latest
         run: |
-          echo "Downloading Discord IPA from input URL..."
+          INFO=$(curl -fsSL "https://itunes.apple.com/lookup?bundleId=com.hammerandchisel.discord&country=us")
+          VERSION=$(printf '%s' "$INFO" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d['results'][0]['version'] if d.get('resultCount') else '')")
+          echo "Latest Discord iOS version (iTunes): ${VERSION:-unknown}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      # -----------------------------------------------------------------
+      # Acquire the decrypted Discord IPA.
+      #   1) If ipa_url was provided, just download it.
+      #   2) Otherwise auto-fetch the latest decrypted IPA from
+      #      decryptedappstore (needs DECRYPTEDAPPSTORE_TOKEN secret).
+      # -----------------------------------------------------------------
+      - name: Download Discord IPA from provided URL
+        if: ${{ inputs.ipa_url != '' }}
+        run: |
+          echo "Using manually provided ipa_url"
           curl -fL --retry 3 --retry-delay 5 -o discord.ipa "${{ inputs.ipa_url }}"
+
+      - name: Auto-fetch latest decrypted Discord IPA
+        if: ${{ inputs.ipa_url == '' }}
+        uses: level3tjg/decryptedappstore-action@main
+        with:
+          appstore_url: "https://apps.apple.com/us/app/discord-talk-play-hang-out/id985746746"
+          path: discord.ipa
+          version: latest-available
+          token: ${{ secrets.DECRYPTEDAPPSTORE_TOKEN }}
+
+      - name: Validate IPA
+        run: |
+          if [ ! -f discord.ipa ]; then
+            echo "::error::No Discord IPA was produced. Provide 'ipa_url' or set the DECRYPTEDAPPSTORE_TOKEN secret."
+            exit 1
+          fi
           ls -lh discord.ipa
           file discord.ipa
+          TYPE=$(file --mime-type -b discord.ipa)
+          if [ "$TYPE" != "application/x-ios-app" ] && [ "$TYPE" != "application/zip" ]; then
+            echo "::error::Downloaded file is not a valid IPA (detected: $TYPE)."
+            exit 1
+          fi
 
       - name: Extract metadata from KettuTweak/control
         id: meta
@@ -108,6 +175,7 @@ jobs:
         run: |
           unzip -q "${{ steps.meta.outputs.app_name }}.ipa" -d _ipa_inspect
           DISCORD_VERSION=$(plutil -p _ipa_inspect/Payload/Discord.app/Info.plist | grep CFBundleShortVersionString | cut -d '"' -f 4)
+          [ -z "$DISCORD_VERSION" ] && DISCORD_VERSION="${{ steps.discord_latest.outputs.version }}"
           echo "discord_version=$DISCORD_VERSION" >> $GITHUB_OUTPUT
           rm -rf _ipa_inspect
 
@@ -123,7 +191,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.discord_ver.outputs.discord_version }}
-          name: Kettu ${{ steps.discord_ver.outputs.discord_version }}
+          name: Discord ${{ steps.discord_ver.outputs.discord_version }}
           files: ${{ steps.meta.outputs.app_name }}.ipa
           generate_release_notes: true
           fail_on_unmatched_files: true

@@ -1,13 +1,10 @@
 import patchErrorBoundary from "@core/debug/patches/patchErrorBoundary";
 import initFixes from "@core/fixes";
-import { initFetchI18nStrings } from "@core/i18n";
+import { initLarp } from "@core/larp";
 import initSettings from "@core/ui/settings";
 import { initVendettaObject } from "@core/vendetta/api";
-import { VdPluginManager } from "@core/vendetta/plugins";
 import { updateFonts } from "@lib/addons/fonts";
-import { initPlugins, updatePlugins } from "@lib/addons/plugins";
 import { initThemes } from "@lib/addons/themes";
-import { patchCommands } from "@lib/api/commands";
 import { patchLogHook } from "@lib/api/debug";
 import { injectFluxInterceptor } from "@lib/api/flux";
 import { patchJsx } from "@lib/api/react/jsx";
@@ -18,34 +15,34 @@ import { initDebugger } from "@lib/api/debug";
 import * as lib from "./lib";
 
 export default async () => {
-    // Load everything in parallel
-
+    // Load everything in parallel.
+    //
+    // Intentionally omitted vs. upstream: external plugin/repo fetching, remote
+    // i18n fetching, and slash-command registration. Nothing is loaded from a
+    // remote source — the privacy plugin is bundled inline (see @core/larp).
     await Promise.all([
         initThemes(),
         injectFluxInterceptor(),
         patchSettings(),
         patchLogHook(),
-        patchCommands(),
         patchJsx(),
         initVendettaObject(),
-        initFetchI18nStrings(),
         initSettings(),
         initFixes(),
         patchErrorBoundary(),
-        updatePlugins(),
         updateFonts(),
-        initPlugins(),
-        VdPluginManager.initPlugins(),
     ]).then(
         // Push them all to unloader
         u => u.forEach(f => f && lib.unload.push(f))
     );
 
-    initDebugger()
+    // The vendetta global is now ready; bring up the inlined privacy plugin.
+    lib.unload.push(await initLarp());
+
+    initDebugger();
 
     // Assign window object
     window.bunny = lib;
 
-    // We good :)
-    logger.log("Kettu is ready!");
+    logger.log("Ready");
 };
